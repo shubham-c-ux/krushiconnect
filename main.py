@@ -4,7 +4,7 @@ import re
 import secrets
 from typing import Optional
 
-import http
+import httpx2
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -19,6 +19,9 @@ STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+DATA_GOV_API_KEY = os.environ.get("DATA_GOV_API_KEY", "").strip()
+AGMARKNET_URL = "https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070"
+
 
 
 # ----------------- Schemas -----------------
@@ -138,7 +141,7 @@ def get_stats():
 async def get_weather(lat: float = 19.9615, lon: float = 79.2961, city: str = "Chandrapur"):
     url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,relative_humidity_2m,wind_speed_10m,precipitation&timezone=Asia%2FKolkata"
     try:
-        async with http.AsyncClient(timeout=8.0) as client:
+        async with httpx2.AsyncClient(timeout=8.0) as client:
             r = await client.get(url)
             r.raise_for_status()
             data = r.json().get("current", {})
@@ -361,21 +364,75 @@ def analyze_problem(req: ProblemRequest, authorization: Optional[str] = Header(N
         conn.close()
 
 
-# ----------------- Bazar Bhav -----------------
+
+# ----------------- Bazar Bhav (Live Agmarknet + SQLite Fallback) -----------------
 @app.get("/api/bazar-bhav")
-def get_bazar_bhav(crop: Optional[str] = None):
+async def get_bazar_bhav(crop: Optional[str] = None, state: str = "Maharashtra"):
+    if DATA_GOV_API_KEY:
+        try:
+            params = {
+                "api-key": DATA_GOV_API_KEY,
+                "format": "json",
+                "limit": 100,
+                "filters[state]": state,
+            }
+            if crop and crop.lower() != "all":
+                params["filters[commodity]"] = crop
+
+            async with httpx2.AsyncClient(timeout=12.0) as client:
+                r = await client.get(AGMARKNET_URL, params=params)
+                r.raise_for_status()
+                records = r.json().get("records", [])
+
+            if records:
+                data = []
+                for rec in records:
+                    data.append({
+                        "crop": rec.get("commodity", ""),
+                        "mandi_name": rec.get("market", ""),
+                        "district": rec.get("district", ""),
+                        "min_price": float(rec.get("min_price") or 0),
+                        "max_price": float(rec.get("max_price") or 0),
+                        "modal_price": float(rec.get("modal_price") or 0),
+                        "arrival_date": rec.get("arrival_date", ""),
+                    })
+
+                data.sort(key=lambda x: (x["crop"], -x["modal_price"]))
+                best = {}
+                for row in data:
+                    if row["crop"] not in best or row["modal_price"] > best[row["crop"]]["modal_price"]:
+                        best[row["crop"]] = row
+
+                return {
+                    "source": "live_agmarknet",
+                    "rates": data,
+                    "best_markets": list(best.values()),
+                }
+        except Exception:
+            pass  # Fallback to SQLite if Agmarknet times out or errors
+
+    # Fallback: existing SQLite bazar_bhav table
     conn = get_conn()
     try:
-        if crop and crop != "all":
-            rows = conn.execute("SELECT * FROM bazar_bhav WHERE lower(crop) = lower(?) ORDER BY modal_price DESC", (crop,)).fetchall()
+        if crop and crop.lower() != "all":
+            rows = conn.execute(
+                "SELECT * FROM bazar_bhav WHERE lower(crop) = lower(?) ORDER BY modal_price DESC",
+                (crop,),
+            ).fetchall()
         else:
-            rows = conn.execute("SELECT * FROM bazar_bhav ORDER BY crop ASC, modal_price DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM bazar_bhav ORDER BY crop ASC, modal_price DESC"
+            ).fetchall()
         data = [dict(r) for r in rows]
         best = {}
-        for r in data:
-            if r["crop"] not in best or r["modal_price"] > best[r["crop"]]["modal_price"]:
-                best[r["crop"]] = r
-        return {"rates": data, "best_markets": list(best.values())}
+        for row in data:
+            if row["crop"] not in best or row["modal_price"] > best[row["crop"]]["modal_price"]:
+                best[row["crop"]] = row
+        return {
+            "source": "sqlite_fallback",
+            "rates": data,
+            "best_markets": list(best.values()),
+        }
     finally:
         conn.close()
 
@@ -433,101 +490,4 @@ def kisan_chatbot(req: ChatRequest):
         return {"reply": "Ask me about Bazar Bhav, crop spraying (fawarani davai), verified Krushi Specialists, or produce buyers.", "source": "db"}
     finally:
         conn.close()
-from datetime import date
 
-DATA_GOV_API_KEY = os.environ.get("DATA_GOV_API_KEY", "").strip()
-# Resource ID for "Current Daily Price of Various Commodities from Various Markets (Mandi)"
-AGMARKNET_RESOURCE_ID = "9ef84268-d588-465a-a308-a864a43d0070"
-
-
-class BhavUpdateRequest(BaseModel):
-    crop: str
-    mandi_name: str
-    district: str
-    min_price: float
-    max_price: float
-    modal_price: float
-
-
-@app.post("/api/bazar-bhav/sync")
-async def sync_live_bazar_bhav(state: str = "Maharashtra"):
-    if not DATA_GOV_API_KEY:
-        raise HTTPException(
-            400,
-            "DATA_GOV_API_KEY is not set. Register for a free key on data.gov.in and set $env:DATA_GOV_API_KEY."
-        )
-
-    url = f"https://api.data.gov.in/resource/{AGMARKNET_RESOURCE_ID}"
-    params = {
-        "api-key": DATA_GOV_API_KEY,
-        "format": "json",
-        "limit": 100,
-        "filters[state]": state,
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            r = await client.get(url, params=params)
-            r.raise_for_status()
-            records = r.json().get("records", [])
-    except Exception as e:
-        raise HTTPException(502, f"Failed to fetch live mandi prices: {e}")
-
-    if not records:
-        return {"ok": False, "message": "No live records returned today."}
-
-    conn = get_conn()
-    try:
-        today_str = str(date.today())
-        updated = 0
-        for rec in records:
-            crop = (rec.get("commodity") or "").strip()
-            mandi = (rec.get("market") or "").strip()
-            district = (rec.get("district") or "").strip()
-            if not crop or not mandi:
-                continue
-            try:
-                min_p = float(rec.get("min_price") or 0)
-                max_p = float(rec.get("max_price") or 0)
-                modal_p = float(rec.get("modal_price") or 0)
-            except ValueError:
-                continue
-
-            existing = conn.execute(
-                "SELECT id FROM bazar_bhav WHERE lower(crop)=lower(?) AND lower(mandi_name)=lower(?)",
-                (crop, mandi),
-            ).fetchone()
-            if existing:
-                conn.execute("""
-                    UPDATE bazar_bhav
-                    SET district=?, min_price=?, max_price=?, modal_price=?, updated_date=?
-                    WHERE id=?
-                """, (district, min_p, max_p, modal_p, today_str, existing["id"]))
-            else:
-                conn.execute("""
-                    INSERT INTO bazar_bhav (crop, mandi_name, district, min_price, max_price, modal_price, updated_date)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (crop, mandi, district, min_p, max_p, modal_p, today_str))
-            updated += 1
-        conn.commit()
-        return {"ok": True, "updated": updated, "date": today_str}
-    finally:
-        conn.close()
-
-
-@app.post("/api/bazar-bhav")
-def update_bazar_bhav_manual(req: BhavUpdateRequest, authorization: Optional[str] = Header(None)):
-    user = require_user(authorization)
-    if user["role"] != "admin":
-        raise HTTPException(403, "Only Admins can manually update Bazar Bhav.")
-    conn = get_conn()
-    try:
-        today_str = str(date.today())
-        conn.execute("""
-            INSERT INTO bazar_bhav (crop, mandi_name, district, min_price, max_price, modal_price, updated_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (req.crop.strip(), req.mandi_name.strip(), req.district.strip(), req.min_price, req.max_price, req.modal_price, today_str))
-        conn.commit()
-        return {"ok": True, "message": "Bazar Bhav rate added.", "date": today_str}
-    finally:
-        conn.close()
