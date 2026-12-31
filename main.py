@@ -377,17 +377,16 @@ async def get_bazar_bhav(crop: Optional[str] = None, state: str = "Maharashtra")
                 "filters[state]": state,
             }
             if crop and crop.lower() != "all":
-                params["filters[commodity]"] = crop
+                params["filters[commodity]"] = crop.strip().title()
 
-            async with httpx2.AsyncClient(timeout=12.0) as client:
+            async with httpx.AsyncClient(timeout=12.0) as client:
                 r = await client.get(AGMARKNET_URL, params=params)
                 r.raise_for_status()
                 records = r.json().get("records", [])
 
             if records:
-                data = []
-                for rec in records:
-                    data.append({
+                data = [
+                    {
                         "crop": rec.get("commodity", ""),
                         "mandi_name": rec.get("market", ""),
                         "district": rec.get("district", ""),
@@ -395,7 +394,9 @@ async def get_bazar_bhav(crop: Optional[str] = None, state: str = "Maharashtra")
                         "max_price": float(rec.get("max_price") or 0),
                         "modal_price": float(rec.get("modal_price") or 0),
                         "arrival_date": rec.get("arrival_date", ""),
-                    })
+                    }
+                    for rec in records
+                ]
 
                 data.sort(key=lambda x: (x["crop"], -x["modal_price"]))
                 best = {}
@@ -408,8 +409,8 @@ async def get_bazar_bhav(crop: Optional[str] = None, state: str = "Maharashtra")
                     "rates": data,
                     "best_markets": list(best.values()),
                 }
-        except Exception:
-            pass  # Fallback to SQLite if Agmarknet times out or errors
+        except Exception as e:
+            print(f"[bazar-bhav] Agmarknet error: {e}")
 
     # Fallback: existing SQLite bazar_bhav table
     conn = get_conn()
@@ -435,6 +436,7 @@ async def get_bazar_bhav(crop: Optional[str] = None, state: str = "Maharashtra")
         }
     finally:
         conn.close()
+
 
 
 # ----------------- Buyers -----------------
